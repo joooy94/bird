@@ -1,0 +1,57 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: bird-db
+    environment:
+      POSTGRES_DB: bird
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: birdpass
+    ports:
+      - "5432:5432"
+    volumes:
+      - bird_pg_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bird"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bird-api
+    environment:
+      APP_NAME: birdmap-api
+      APP_ENV: dev
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: bird
+      DB_USER: postgres
+      DB_PASSWORD: birdpass
+      EBIRD_API_KEY: ${EBIRD_API_KEY:-}
+      XENO_API_KEY: ${XENO_API_KEY:-}
+      OPENWEATHER_API_KEY: ${OPENWEATHER_API_KEY:-}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://localhost:8000
+        VITE_AMAP_KEY: ${VITE_AMAP_KEY:-}
+    container_name: bird-web
+    ports:
+      - "5173:80"
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  bird_pg_data:

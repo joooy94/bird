@@ -1,0 +1,486 @@
+🪶  羽·迹  API 集成规格
+鸟种百科 · 分布数据 · 图片 · 音频
+四大开放 API 调用规范  ·  v1.0  ·  2025
+本文档说明
+本文档描述羽迹网站中鸟种百科页（/birds）、地点详情页鸟种图鉴 Tab、首页地图热力图、鸟种详情分布地图四个模块所涉及的外部 API 集成规范，包括各 API 的作用边界、调用方式、返回字段映射、缓存策略及与页面的具体结合方式。
+四个 API 全部免费开放，均无需付费订阅。eBird 需填写申请表（秒过），其余三个无需注册即可调用。
+一、四大 API 总览与职责分工
+四个 API 职责清晰，互不替代，组合覆盖鸟类数据的全部维度：
+API
+数据类型
+用于哪些页面
+是否需要 Key
+eBird API v2
+分布记录、目击频次、热点列表
+首页热力图、地点详情、鸟种分布地图
+需要，填表秒批
+iNaturalist API
+鸟类照片（CC 协议）、观测坐标
+鸟种百科图片、地点详情图鉴 Tab
+无需
+Avibase API
+物种分类、学名、中文名、描述文字
+鸟种百科基础信息、分类浏览树
+无需
+xeno-canto API
+鸟鸣音频（MP3）
+鸟种详情页播放器
+无需
+重要原则：结构化筛选（按月份/地点查询有哪些鸟）走后端数据库，不走外部 API。
+外部 API 只负责「丰富内容」——图片、音频、分布坐标、百科描述，不参与核心筛选逻辑。
+所有外部 API 响应必须在后端缓存，前端不直接调用任何外部 API。
+二、eBird API v2
+2.1 申请方式
+访问 https://ebird.org/api/keygen，登录 eBird 账号后填写项目信息
+项目名称：YuJi - China Bird Photography Guide
+用途描述：Non-commercial web app displaying bird sighting data on an interactive China map to help wildlife photographers plan visits by location and season
+Key 即时生成，无需等待审核
+Key 放在请求头：X-eBirdApiToken: {your_key}
+2.2 用于首页地图：热点分布数据
+获取地图视野内的观鸟热点
+# 获取某坐标附近的 eBird 官方热点列表
+GET https://api.ebird.org/v2/ref/hotspot/geo
+  ?lat=35.0
+  &lng=105.0
+  &dist=500        # 半径 500km，覆盖全国用更大值
+  &fmt=json
+→ 返回字段（每个热点）：
+  locId       : 热点唯一ID，如 L1234567
+  locName     : 地点名称
+  countryCode : CN
+  subnational1Code : CN-YN（省级代码）
+  lat / lng   : 坐标
+  numSpeciesAllTime : 累计记录鸟种总数
+获取某热点的历史记录（用于计算月份频次）
+# 获取某热点某历史日期的目击记录
+GET https://api.ebird.org/v2/data/obs/{locId}/historic/{y}/{m}/{d}
+  ?ranked=mrec
+  &detail=simple
+# 批量拉取某热点全年数据（离线处理）
+# 按月循环调用，每月取1-3个代表日期，聚合计算月度频次
+# 结果存入数据库，不在用户请求时实时计算
+获取某地点最近目击记录（实时展示）
+# 某热点近期记录，用于地点详情页「最近目击」模块
+GET https://api.ebird.org/v2/data/obs/{locId}/recent
+  ?maxResults=20
+  &detail=simple
+→ 返回字段：
+  speciesCode : 物种代码，如 redcra1（丹顶鹤）
+  comName     : 英文通用名
+  sciName     : 学名
+  obsDt       : 目击日期
+  howMany     : 数量
+  locName     : 地点名
+2.3 用于鸟种详情：中国分布坐标
+# 获取某物种在中国的所有历史观测坐标（用于分布热力图）
+GET https://api.ebird.org/v2/data/obs/CN/recent
+  ?speciesCode=redcra1   # eBird 物种代码
+  &maxResults=200
+  &includeProvisional=false
+# 按省份缩小范围（如云南 CN-YN）
+GET https://api.ebird.org/v2/data/obs/CN-YN/recent
+  ?speciesCode=grpcra1
+→ 每条记录包含 lat/lng，前端用这些坐标渲染热力图层
+→ 建议离线批量拉取后存 DB，不每次实时请求
+2.4 物种代码查询
+# 获取中国所有记录鸟种的完整列表（含 speciesCode）
+GET https://api.ebird.org/v2/product/spplist/CN
+# 单个物种信息查询
+GET https://api.ebird.org/v2/ref/taxonomy/ebird
+  ?species=redcra1
+  &fmt=json
+→ 返回：sciName（学名）、comName（英文名）、order、familyComName
+→ 中文名需从 Avibase 获取，eBird 本身只有英文
+2.5 缓存策略
+数据类型
+缓存位置
+缓存时长
+更新方式
+热点列表（全国）
+数据库
+30天
+定时任务每月更新一次
+月度鸟种频次
+数据库
+永久
+离线批量计算，人工触发更新
+最近目击记录
+Redis
+6小时
+TTL 过期自动失效
+物种代码映射表
+数据库
+永久
+新版 taxonomy 发布时手动更新
+eBird 每日请求上限约 10,000 次。所有历史数据应离线批量拉取后存本地数据库，用户请求时查本地，不实时打 eBird。只有「最近目击记录」这类需要新鲜数据的场景才实时调用。
+三、iNaturalist API
+3.1 基本信息
+Base URL：https://api.inaturalist.org/v1
+无需 Key，只读接口完全开放，直接调用
+请求频率限制：每秒 1 次，每天 10,000 次
+图片版权：CC BY-NC，必须展示 attribution 字段，不可商业使用
+3.2 用于鸟种百科：获取物种图片
+按学名查询图片（最常用）
+# 获取某鸟种在中国的带图片观测记录
+GET https://api.inaturalist.org/v1/observations
+  ?taxon_name=Grus japonensis   # 学名，比中文名更精准
+  &place_id=6903                # 6903 = 中国
+  &has_photos=true
+  &quality_grade=research       # 只取经过社区审核的高质量记录
+  &order=votes                  # 按社区评分排序，图片质量更好
+  &per_page=10
+→ 关键返回字段：
+  results[].photos[0].url              : 图片基础 URL（square 尺寸）
+  results[].photos[0].attribution      : 版权信息，必须展示
+  results[].photos[0].license_code     : cc-by-nc 等
+  results[].taxon.default_photo.medium_url : 中等尺寸图片
+  results[].location                   : 观测坐标 '47.2,124.1'
+  results[].observed_on                : 观测日期
+图片尺寸替换规则
+# iNaturalist 图片 URL 通过替换路径中的尺寸关键词获取不同规格
+# 原始 URL 示例：
+# https://inaturalist-open-data.s3.amazonaws.com/photos/123/square.jpg
+square   → 75×75px    （列表缩略图）
+small    → 240px宽    （卡片图）
+medium   → 500px宽    （详情页主图）
+large    → 1024px宽   （全屏展示）
+original → 原始尺寸   （谨慎使用，文件较大）
+# 替换方法：url.replace('/square.', '/medium.')
+3.3 用于地点详情：获取该地点附近的鸟类照片
+# 按坐标范围查询附近的鸟类带图片记录
+GET https://api.inaturalist.org/v1/observations
+  ?lat=39.8&lng=119.5   # 地点坐标（北戴河）
+  &radius=30            # 半径 30km
+  &taxon_name=Aves      # 鸟纲，覆盖所有鸟类
+  &has_photos=true
+  &quality_grade=research
+  &order=votes
+  &per_page=20
+# 用于地点详情页「鸟种图鉴 Tab」中每张鸟种卡片的配图
+# 按 taxon.id 分组，每个鸟种取评分最高的一张
+3.4 按 taxon_id 批量查询（推荐）
+# 先用学名查到 taxon_id，再用 id 查询（更稳定，避免学名歧义）
+# Step 1: 查 taxon_id
+GET https://api.inaturalist.org/v1/taxa
+  ?q=Grus japonensis
+  &rank=species
+→ results[0].id  即为 taxon_id，如 4849
+# Step 2: 用 taxon_id 查图片
+GET https://api.inaturalist.org/v1/observations
+  ?taxon_id=4849
+  &place_id=6903
+  &has_photos=true
+  &quality_grade=research
+  &per_page=6
+3.5 前端展示规范
+展示位置
+推荐图片尺寸
+Attribution 展示方式
+鸟种百科卡片网格
+small（240px）
+hover 时显示在图片底部
+鸟种详情页主图
+medium（500px）
+图片右下角常驻显示
+地点详情鸟种卡片
+small（240px）
+卡片底部小字
+全屏灯箱查看
+large（1024px）
+图片下方单独一行
+attribution 字段示例：「(c) 张三, some rights reserved (CC BY-NC)」。这是 CC 协议的强制要求，漏掉会有版权风险。建议统一封装一个 <PhotoCredit /> 组件，所有 iNaturalist 图片复用。
+四、Avibase API
+4.1 基本信息
+Base URL：https://avibase.bsc-eoc.org/avibase.jsp（网页）
+API 端点：https://avibase.bsc-eoc.org/checklist.jsp（数据接口）
+无需注册，无需 Key，直接调用
+主要提供：物种分类体系、学名与各语言通用名、物种在各地区的分布状态
+注意：Avibase 没有图片，只有文字数据
+4.2 用于鸟种百科：获取中国鸟种清单
+# 获取中国鸟种完整清单（含中文名、学名、分类）
+GET https://avibase.bsc-eoc.org/checklist.jsp
+  ?region=CN             # 国家代码
+  &list=avibase          # 使用 Avibase 分类体系
+  &lang=ZH               # 返回中文名
+  &format=json
+→ 返回字段：
+  avibaseid   : Avibase 物种唯一 ID
+  scientific  : 学名
+  english     : 英文名
+  chinese     : 中文名
+  order       : 目
+  family      : 科
+  status      : 分布状态（breeding/wintering/passage/resident）
+4.3 用于鸟种百科：获取单个物种详情
+# 按 Avibase ID 查询物种详情
+GET https://avibase.bsc-eoc.org/species.jsp
+  ?avibaseid=XXXXXXXX    # 从清单接口获取的 avibaseid
+  &lang=ZH
+  &format=json
+→ 返回字段：
+  scientific       : 学名
+  chinese          : 中文名
+  order            : 目名
+  family           : 科名
+  description      : 物种描述（若有）
+  distribution     : 全球分布描述文字
+  status_in_region : 在中国的分布状态
+  synonyms[]       : 历史同物异名（分类有变化时有用）
+4.4 用于分类浏览树：构建目/科/种层级
+# 获取中国鸟类分类层级（用于百科页左侧导航树）
+# Step 1: 获取全部鸟种清单（含 order/family 字段）
+# Step 2: 按 order 分组 → 按 family 分组 → 物种列表
+# Step 3: 存入数据库，构建三级嵌套结构
+# 数据结构示例：
+{
+  order: '鹤形目 Gruiformes',
+  families: [{
+    family: '鹤科 Gruidae',
+    species: [
+      { id:'...', name_zh:'丹顶鹤', name_latin:'Grus japonensis' },
+      { id:'...', name_zh:'白鹤',   name_latin:'Grus leucogeranus' },
+    ]
+  }]
+}
+4.5 与 eBird speciesCode 的映射
+# Avibase ID 和 eBird speciesCode 是两套不同的物种编码系统
+# 需要建立映射表，才能跨 API 查询同一物种
+# 映射方式：
+# 1. eBird taxonomy API 返回 sciName（学名）
+# 2. Avibase checklist 也返回 scientific（学名）
+# 3. 以学名为 key，在后端数据库建立映射表：
+species_mapping 表：
+  scientific_name  → 主键
+  ebird_code       → redcra1
+  avibase_id       → XXXXXXXX
+  inat_taxon_id    → 4849
+  name_zh          → 丹顶鹤
+  name_en          → Red-crowned Crane
+# 此表一次性离线建立，后续所有跨 API 查询走这张映射表
+建立 species_mapping 映射表是整个数据层最重要的基础工作。三个 API 使用各自的物种编码，只有通过学名建立统一映射，才能做到「点击一个鸟种，同时展示 Avibase 百科 + iNaturalist 图片 + eBird 分布 + xeno-canto 音频」。建议在项目初期优先完成这张表的构建。
+五、xeno-canto API
+5.1 基本信息
+Base URL：https://xeno-canto.org/api/2/recordings
+无需注册，无需 Key，完全开放
+专注鸟鸣录音，覆盖全球物种，中国鸟种收录较完整
+音频格式：MP3，可直接作为 <audio> src 使用
+版权：各录音有独立授权，多数为 CC BY-NC-SA，需展示录音者信息
+5.2 用于鸟种详情：获取鸟鸣音频
+# 按学名查询中国境内的鸟鸣录音
+GET https://xeno-canto.org/api/2/recordings
+  ?query=Grus+japonensis+cnt:china
+# query 参数说明：
+# Grus japonensis  : 学名（空格用+连接）
+# cnt:china        : 限定中国境内录音
+# q:A              : 可加质量筛选（A=最高质量）
+# type:call        : 可限定录音类型（song/call/alarm）
+→ 返回结构：
+{
+  numRecordings: 42,
+  recordings: [{
+    id      : '123456',
+    en      : 'Red-crowned Crane',
+    sp      : 'Grus japonensis',
+    cnt     : 'China',
+    loc     : '黑龙江省',
+    date    : '2023-05-12',
+    type    : 'call',
+    quality : 'A',
+    length  : '0:32',
+    rec     : '录音者姓名',
+    lic     : 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
+    file    : 'https://xeno-canto.org/123456/download',  // MP3 直链
+    sono    : { small: '...', med: '...', large: '...' } // 声谱图
+  }]
+}
+5.3 前端播放器规范
+每个鸟种展示前 3 条质量最高（quality=A 优先）的录音
+播放器 UI：录音类型标签 + 时长 + 录音地点 + 录音者 + 播放/暂停按钮
+声谱图（sono.small）可选展示，增加科普趣味性
+点击播放前预加载（<link rel=preload>），减少等待感
+同一时间只允许一个音频播放，切换时自动暂停上一条
+Attribution 展示示例：「录音：张三 · 2023年5月 · 黑龙江 · CC BY-NC-SA」
+六、与各页面的具体结合方式
+6.1 首页地图 → 热点分布热力图
+数据流程：
+用户打开首页
+  │
+  ▼ 后端查数据库（已离线同步的 eBird 热点数据）
+  │
+  ▼ 按当前月份过滤（month 字段）
+  │
+  ▼ 返回热点列表 [{ locId, name, lat, lng, bird_count, type }]
+  │
+  ▼ 前端在地图上渲染热点标注（立柱高度 = bird_count）
+# eBird 热点数据离线同步方案：
+# 每月运行一次定时任务，批量拉取全国热点列表
+# 对每个热点，拉取当月历史记录并统计鸟种数
+# 结果写入 spots 表和 sightings 表
+热力图层（鸟种活跃度渲染）：
+# 用 eBird 历史坐标数据渲染热力图
+# 前端使用高德地图 HeatMap 图层 或 Three.js 热力贴图
+数据格式：[{ lat, lng, weight }]
+  lat/lng : 来自 eBird 目击记录坐标
+  weight  : 该坐标附近的目击记录密度（离线聚合计算）
+# 按月份分别存储热力数据，切换月份时替换数据集
+# 热力图只在 zoom >= 5 时显示，避免全国视角下过于密集
+6.2 地点详情页 → 鸟种图鉴 Tab
+每张鸟种卡片的数据来源：
+卡片字段
+数据来源
+获取时机
+鸟种中文名、学名
+本地数据库（species_mapping 表）
+页面加载时
+稀有度标签
+本地数据库（sightings.rarity）
+页面加载时
+出现概率条
+本地数据库（eBird 月度频次离线计算）
+页面加载时
+鸟类照片
+iNaturalist API（实时请求，有缓存）
+卡片进入视口时（懒加载）
+鸟鸣播放按钮
+xeno-canto API（用户点击时请求）
+用户交互触发
+# 图片懒加载策略（减少初始请求量）
+# 使用 IntersectionObserver 监听卡片是否进入视口
+# 进入视口时才发起 iNaturalist 图片请求
+# 后端图片代理端点（避免前端直接跨域请求 iNaturalist）
+GET /api/birds/{scientific_name}/photo
+→ 后端查 Redis 缓存（有效期 7 天）
+→ 缓存未命中时调用 iNaturalist API
+→ 返回 { url, attribution, license }
+6.3 鸟种百科页（/birds）
+页面初始化数据流：
+# Step 1: 构建分类浏览树（一次性离线，存 DB）
+Avibase checklist API → 按 order/family 分组 → 存 taxonomy 表
+# Step 2: 用户打开 /birds 页面
+后端查 taxonomy 表 → 返回三级分类树 JSON
+前端渲染左侧导航树（目 → 科 → 种）
+# Step 3: 用户点击某个鸟种
+后端查 species_mapping 表获取所有 API 的 ID
+并行发起三个请求：
+  ① 查本地 DB → 基础信息 + 月度频次 + 所在热点
+  ② 调 iNaturalist API → 图片列表（最多 6 张）
+  ③ 查 Redis 缓存 → xeno-canto 音频（缓存未命中则实时请求）
+合并返回前端，渲染鸟种详情页
+6.4 鸟种详情 → 中国分布地图
+# 用 eBird 历史坐标渲染该鸟种在中国的分布热力图
+# 离线预计算（推荐）：
+# 定时任务按物种聚合 eBird 坐标，网格化后存 DB
+# 网格粒度：0.5° × 0.5°（约 50km × 50km）
+GET /api/birds/{id}/distribution
+→ [{ lat, lng, count }]   # 约 200-500 个网格点
+# 前端渲染：
+# 高德地图 HeatMap 图层（平面视图）
+# 或 Three.js 热力贴图叠加在半球体上（球体视图）
+# 叠加月份维度（P1）：
+# 存储时额外记录 month 字段
+# 前端加月份滑块，切换不同季节的分布变化
+七、后端 API 封装层设计
+前端不直接调用任何外部 API，全部通过后端代理层访问。原因：隐藏 eBird Key、统一缓存、避免跨域问题、便于限流和监控。
+7.1 封装端点汇总
+前端调用端点
+后端实际调用
+缓存时长
+GET /api/birds/{id}/photo
+iNaturalist /observations
+Redis 7天
+GET /api/birds/{id}/audio
+xeno-canto /recordings
+Redis 30天
+GET /api/birds/{id}/distribution
+本地DB（离线eBird数据）
+DB永久
+GET /api/birds/{id}/info
+本地DB（离线Avibase数据）
+DB永久
+GET /api/spots/{id}/recent
+eBird /data/obs/{locId}/recent
+Redis 6小时
+GET /api/spots/heatmap
+本地DB（离线eBird坐标）
+DB永久
+7.2 错误降级策略
+外部 API 故障
+降级方案
+iNaturalist 超时/限流
+展示占位图（插画风鸟类剪影），不报错
+xeno-canto 无录音
+隐藏播放按钮，不展示音频模块
+eBird 实时接口故障
+展示「暂无最新数据」，用缓存兜底
+Avibase 数据缺失
+用 eBird 返回的英文名 + 本地中文名替代
+八、数据初始化任务（上线前必做）
+以下任务在项目上线前一次性执行，建立本地数据库基础数据：
+任务
+数据来源
+存储目标
+预计耗时
+拉取中国鸟种清单
+Avibase checklist CN
+species 表
+< 1小时
+构建 species_mapping 映射表
+eBird taxonomy + Avibase + iNat taxa
+species_mapping 表
+2-4小时
+拉取全国 eBird 热点列表
+eBird /ref/hotspot/geo
+spots 表
+< 30分钟
+计算各热点月度鸟种频次
+eBird 历史记录（按月循环）
+sightings 表
+1-2天
+计算各物种中国分布网格
+eBird 历史坐标（按物种循环）
+distribution 表
+2-3天
+预缓存热门物种图片
+iNaturalist API
+Redis + OSS
+4-8小时
+「计算各热点月度鸟种频次」和「计算各物种中国分布网格」耗时最长，建议用异步任务队列分批处理（如 Celery + Redis），不要单线程循环。
+初期可只处理 spec 中已有的 8 个核心热点 + 50 个热门物种，覆盖 90% 的用户访问场景，其余物种按需补充。
+九、开发优先级
+优先级
+任务
+依赖
+P0 · 必须
+建立 species_mapping 映射表
+无，最优先
+P0 · 必须
+Avibase 物种清单离线入库
+无
+P0 · 必须
+eBird 热点列表离线入库
+eBird Key
+P0 · 必须
+iNaturalist 图片代理端点
+species_mapping
+P0 · 必须
+鸟种百科页分类浏览（静态数据）
+Avibase 入库完成
+P1 · 重要
+eBird 月度频次计算
+热点列表入库
+P1 · 重要
+鸟种详情页（图片 + 分类 + 分布）
+映射表 + 分布数据
+P1 · 重要
+xeno-canto 音频集成
+species_mapping
+P1 · 重要
+首页地图热力图层
+eBird 分布网格计算
+P2 · 可选
+月份维度分布变化动画
+分布数据含 month 字段
+P2 · 可选
+iNaturalist 图片轮播（多张）
+P0 图片代理完成
+羽·迹  ·  API 集成规格 v1.0  ·  eBird · iNaturalist · Avibase · xeno-canto
